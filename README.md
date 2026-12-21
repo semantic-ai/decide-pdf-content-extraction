@@ -10,9 +10,18 @@ pdf-content:
     environment:
       SEGMENTATION__LLM__API_KEY: "SECRET"
       APACHE_TIKA_URL: "http://apache-tika:9998/tika"
-      TARGET_GRAPH: http://mu.semte.ch/graphs/harvesting
+      JOB_GRAPH: http://mu.semte.ch/graphs/harvesting
+      DATA_CONTAINER_GRAPH: http://mu.semte.ch/graphs/harvesting
+      HARVEST_COLLECTIONS_GRAPH: http://mu.semte.ch/graphs/harvesting
+      REMOTE_OBJECT_GRAPH: http://mu.semte.ch/graphs/harvesting
+      FILES_GRAPH: http://mu.semte.ch/graphs/harvesting
+      EXPRESSIONS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      WORKS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      MANIFESTATIONS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      AI_GRAPH: http://mu.semte.ch/graphs/public/pdf
       PUBLICATION_GRAPH: http://mu.semte.ch/graphs/public/pdf
       MOUNTED_SHARE_FOLDER: "/mnt/share"
+      CONFIG_ENV_VARS: APACHE_TIKA_URL,MOUNTED_SHARE_FOLDER,JOB_GRAPH,DATA_CONTAINER_GRAPH,HARVEST_COLLECTIONS_GRAPH,REMOTE_OBJECT_GRAPH,FILES_GRAPH,EXPRESSIONS_GRAPH,WORKS_GRAPH,MANIFESTATIONS_GRAPH,AI_GRAPH,PUBLICATION_GRAPH,OUTPUT_MODEL,PDF_PAGE_LIMIT
     volumes:
       - ./data/files:/mnt/share
 ```
@@ -21,7 +30,7 @@ pdf-content:
 
 2. Mount the folder data/files in the lblod/app-decide repo as a volume and add the mounted path as the environment variable 'MOUNTED_SHARE_FOLDER'. This is the location where the local PDFs must be stored, whereas the remote PDFs will be saved in the folder 'extract' at that location.
 
-3. The file [sparql_config.py](src/sparql_config.py) allows to easily configure SPARQL prefixes and URIs. In case a single graph for input and a single graph for output is desired, set the environment variables TARGET_GRAPH (input) and/or PUBLICATION_GRAPH (output).
+3. Set the graphs the service reads from and writes to, see [Environment Variables](#environment-variables). Each graph has its own variable; use the same value to combine them in a single graph.
 
 ## Configuration
 
@@ -95,19 +104,95 @@ The service uses a `config.json` file for segmentation settings. The `segmentati
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `max_new_tokens` | int | `25000` | Max output tokens (must be >= `text_limit_chars / 4`) |
+| `max_new_tokens` | int | `26000` | Max output tokens (must be >= `text_limit_chars / 4`) |
 | `text_limit_chars` | int | `100000` | Max input characters sent to the LLM (longer documents are truncated) |
 
 ### Environment Variables
 
-Config values can be overridden via environment variables using the `SEGMENTATION__` prefix, with `__` (double underscore) for nesting:
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `APACHE_TIKA_URL` | none, required | Apache Tika endpoint, e.g. `http://apache-tika:9998/tika` |
+| `MOUNTED_SHARE_FOLDER` | none, required | Path where the shared files folder is mounted, e.g. `/mnt/share` |
+| `JOB_GRAPH` | `http://mu.semte.ch/graphs/jobs` | Input: jobs and tasks |
+| `DATA_CONTAINER_GRAPH` | `http://mu.semte.ch/graphs/data-containers` | Input and results containers |
+| `HARVEST_COLLECTIONS_GRAPH` | `http://mu.semte.ch/graphs/harvest-collections` | Input: harvesting collections (remote PDFs) |
+| `REMOTE_OBJECT_GRAPH` | `http://mu.semte.ch/graphs/remote-objects` | Input: remote data objects (remote PDFs) |
+| `FILES_GRAPH` | `http://mu.semte.ch/graphs/files` | Input: files (local PDFs) |
+| `EXPRESSIONS_GRAPH` | `http://mu.semte.ch/graphs/expressions` | `eli` output: Expressions |
+| `WORKS_GRAPH` | `http://mu.semte.ch/graphs/works` | `eli` output: Works |
+| `MANIFESTATIONS_GRAPH` | `http://mu.semte.ch/graphs/manifestations` | `eli` output: Manifestations |
+| `AI_GRAPH` | `http://mu.semte.ch/graphs/ai` | `eli` output: title annotations |
+| `PUBLICATION_GRAPH` | the value of `EXPRESSIONS_GRAPH` | `oslo` output: text and language |
+| `OUTPUT_MODEL` | `eli` | What is written to the triple store: `eli` or `oslo`, see [Output](#output) |
+| `PDF_PAGE_LIMIT` | `10` | PDFs with more pages are not extracted (counted as skipped, not as failed) |
+| `CONFIG_ENV_VARS` | none | Comma-separated names of the environment variables to store in the triple store as the agent's configuration. Names that are not set are skipped. Do not list secrets such as `SEGMENTATION__LLM__API_KEY` |
+| `CONFIG_PATHS` | none | Comma-separated absolute container paths of files or folders to store as the agent's configuration, e.g. `/config/config.json`. The service does not start if a path is relative or a file is missing |
+| `SEGMENTATION__LLM__API_KEY` | none | API key of the LLM provider. Not needed for `OUTPUT_MODEL=oslo` |
+| `SEGMENTATION__LLM__PROVIDER` | from `config.json` | LangChain provider name, e.g. `mistralai` |
+| `SEGMENTATION__LLM__MODEL_NAME` | from `config.json` | Model name, e.g. `mistral-large-2512` |
+| `SEGMENTATION__LLM__BASE_URL` | from `config.json` | Base URL of the LLM endpoint, e.g. `https://api.mistral.ai/v1` |
+
+The other `segmentation` fields from the configuration reference can be overridden in the same way: use the `SEGMENTATION__` prefix, with `__` (double underscore) for nesting.
+
+## Output
+
+`OUTPUT_MODEL` selects what the service writes to the triple store: `eli` or `oslo`. Both extract the text of each PDF with Apache Tika and detect its language.
+
+It also selects which tasks the service handles: `task:operation <http://lblod.data.gift/id/jobs/concept/TaskOperation/pdf-to-eli>` for `eli`, `…/TaskOperation/pdf-to-oslo` for `oslo`.
+
+Local files are processed if their `dct:format` is `"application/pdf"` or if they have no `dct:format` at all. Only files that explicitly state a different format are ignored. A task whose data container holds no PDFs succeeds without doing anything. `share://x` file URIs are read from `{MOUNTED_SHARE_FOLDER}/x`.
+
+### `eli` (default)
+
+For a ready-made ELI structure per decision. An LLM finds the decision titles in the text, and the PDF is split into one decision per title. This requires `SEGMENTATION__LLM__API_KEY`.
+
+**Input:** remote PDFs (`task:hasHarvestingCollection`) or local PDFs (`task:hasFile`).
+
+**Output:** one Manifestation per PDF, and one Work and Expression per decision:
 
 ```
-SEGMENTATION__LLM__API_KEY="your-api-key"
-SEGMENTATION__LLM__PROVIDER="mistralai"
-SEGMENTATION__LLM__MODEL_NAME="mistral-large-2512"
-SEGMENTATION__LLM__BASE_URL="https://api.mistral.ai/v1"
+<manifestation> a eli:Manifestation ;
+                eli:media_type "application/pdf" ;
+                epvoc:byteSize 12345 ;
+                eli:is_exemplified_by <pdf-url> .
+
+<work> a eli:Work ;
+       eli:is_realized_by <expression> .
+
+<expression> a eli:Expression ;
+             epvoc:expressionContent "…decision text…"@nl ;
+             eli:language <http://publications.europa.eu/resource/authority/language/NLD> ;
+             eli:realizes <work> ;
+             eli:is_embodied_by <manifestation> .
 ```
+
+The title of each decision is stored as an annotation (`eli:title`) on its Expression. The parent job is also linked (`ext:shapeForTargets`) to a `sh:NodeShape` that targets all created Expressions.
+
+To keep each PDF as a single Expression, set `ext:splitDecisions false` on the task, its job or the scheduled job that created it. The most specific value wins.
+
+**Results container:** `task:hasResource` for each Manifestation, Work, Expression and title annotation.
+
+**PDFs over `PDF_PAGE_LIMIT`:** only a Manifestation is created, with `ext:skippedDueToPageLimit true`.
+
+### `oslo`
+
+For pipelines that segment the text in a later step (for example with the shape-based entity extractor [shape-ner-service](https://github.com/semantic-ai/shape-ner-service)). No LLM is used, so `SEGMENTATION__LLM__API_KEY` is not needed.
+
+**Input:** remote PDFs (`task:hasHarvestingCollection`) or local PDFs (`task:hasFile`). The text is written on the document the PDF belongs to:
+
+- Remote PDFs: the `<document>` in `nie:dataSource <document>` on the `nfo:RemoteDataObject`. Without that link, the PDF URL (`nie:url`) is used as the document.
+- Local PDFs: the `<document>` in `nie:dataSource <document>` on the mu-file logical file. PDFs without that link are reported as failed.
+
+**Output:** the full text and language on the document, replacing earlier values in `PUBLICATION_GRAPH`:
+
+```
+<document> prov:value "…full text…"@nl ;
+           eli:language <http://publications.europa.eu/resource/authority/language/NLD> .
+```
+
+**Results container:** `task:hasResource <document>` for each extracted PDF.
+
+**PDFs over `PDF_PAGE_LIMIT`:** nothing is written, the PDF is only mentioned in the logs.
 
 ## Running
 Run the container using
@@ -187,7 +272,7 @@ curl -X POST http://localhost:8080/delta \
     }
   ]'
 ```
-The PDFs will be stored in the 'MOUNTED_SHARE_FOLDER', and the corresponding ELI manifestations, expressions and works will be stored in the triple store hosted by lblod/app-decide container.
+The PDFs will be stored in the 'MOUNTED_SHARE_FOLDER', and the results will be stored in the triple store hosted by lblod/app-decide container, as described in [Output](#output).
 
 ### Example 2 - local file
 Open your local SPARQL query editor (by default configured to run on http://localhost:8890/sparql as set by lblod/app-decide), and run the following query to create a Task to extract the content from a local PDF:
@@ -208,7 +293,7 @@ INSERT DATA {
       a task:Task ;
       mu:uuid "demo-pdf-local" ;
       adms:status <http://redpencil.data.gift/id/concept/JobStatus/scheduled> ;
-      task:operation <http://lblod.data.gift/id/jobs/concept/TaskOperation/taskop:pdf-to-eli> ;
+      task:operation <http://lblod.data.gift/id/jobs/concept/TaskOperation/pdf-to-eli> ;
       task:inputContainer <http://data.lblod.info/id/data-container/demo-local> ;
       dct:created "2025-10-31T09:00:00Z"^^xsd:dateTime .
   }
@@ -256,9 +341,11 @@ curl -X POST http://localhost:8080/delta \
     }
   ]'
 ```
-The corresponding ELI manifestations, expressions and works will be stored in the triple store hosted by lblod/app-decide container.
+The results will be stored in the triple store hosted by lblod/app-decide container, as described for `eli` in [Output](#output). To run this example with `OUTPUT_MODEL=oslo`, also add `nie:dataSource <document>` to the file `demo-pdf-3`.
 
-### SPARQL queries to verify the process:
+### SPARQL queries to verify the process
+
+#### Tasks, files and output containers
 Check the tasks after inserting them (including data output containers):
 ```
 PREFIX adms: <http://www.w3.org/ns/adms#>
@@ -321,6 +408,23 @@ WHERE {
 ORDER BY ?fileLocation
 ```
 
+Check the created data output containers:
+```
+PREFIX task: <http://redpencil.data.gift/vocabularies/tasks/>
+PREFIX nfo:  <http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#>
+PREFIX mu:   <http://mu.semte.ch/vocabularies/core/>
+
+SELECT ?container ?resource
+WHERE {
+  GRAPH <http://mu.semte.ch/graphs/harvesting> {
+    ?container a nfo:DataContainer ;
+               task:hasResource ?resource .
+  }
+}
+ORDER BY ?resource
+```
+
+#### `eli` output
 Check the created ELI manifestations:
 ```
 PREFIX eli:   <http://data.europa.eu/eli/ontology#>
@@ -376,18 +480,17 @@ WHERE {
 }
 ```
 
-Check the created data output containers:
+#### `oslo` output
+Check the text and language of the documents:
 ```
-PREFIX task: <http://redpencil.data.gift/vocabularies/tasks/>
-PREFIX nfo:  <http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#>
-PREFIX mu:   <http://mu.semte.ch/vocabularies/core/>
+PREFIX eli:  <http://data.europa.eu/eli/ontology#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
 
-SELECT ?container ?resource
+SELECT ?document ?text ?language
 WHERE {
-  GRAPH <http://mu.semte.ch/graphs/harvesting> {
-    ?container a nfo:DataContainer ;
-               task:hasResource ?resource .
+  GRAPH <http://mu.semte.ch/graphs/public/pdf> {
+    ?document prov:value ?text .
+    OPTIONAL { ?document eli:language ?language . }
   }
 }
-ORDER BY ?resource
 ```

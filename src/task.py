@@ -21,7 +21,34 @@ from decide_ai_service_base.util import write_error_log, get_agent_uri
 from escape_helpers import sparql_escape_uri, sparql_escape_string
 from helpers import query, update, logger
 
-PDF_PAGE_LIMIT = 10
+PDF_PAGE_LIMIT = int(os.getenv("PDF_PAGE_LIMIT", "10"))
+
+# OUTPUT_MODEL=eli (default): ELI Manifestation/Work/Expression per PDF, segmented into decisions by an LLM.
+# OUTPUT_MODEL=oslo: no LLM; the extracted text and language are written on the document the PDF is a file of
+# (?file nie:dataSource ?document; for a remote PDF without it, the PDF URL), in PUBLICATION_GRAPH, for a next step (e.g. shape-ner) to segment it
+# into OSLO decisions (besluit:Besluit, a subclass of eli:Expression).
+OUTPUT_MODEL = os.getenv("OUTPUT_MODEL", "eli").strip().lower()
+OSLO_OUTPUT_GRAPH = os.getenv("PUBLICATION_GRAPH") or GRAPHS["expressions"]
+PDF_FORMAT = "application/pdf"
+# Not in the TASK_OPERATIONS of decide-ai-service-base
+PDF_TO_OSLO_OPERATION = "http://lblod.data.gift/id/jobs/concept/TaskOperation/pdf-to-oslo"
+
+
+def task_operation(output_model: str) -> str:
+    """The task operation to handle: pdf-to-oslo for the oslo output, else pdf-to-eli."""
+    if output_model == "oslo":
+        return PDF_TO_OSLO_OPERATION
+    return TASK_OPERATIONS["pdf_content_extraction"]
+
+
+def share_uri_to_path(share_uri: str, share_root: str) -> str:
+    """Map share://some/file.pdf onto the mounted share folder: {share_root}/some/file.pdf."""
+    relative = share_uri[len("share://"):]
+    root = os.path.abspath(share_root)
+    path = os.path.abspath(os.path.join(root, relative))
+    if not path.startswith(root + os.sep):
+        raise ValueError(f"share:// URI outside the share folder: {share_uri}")
+    return path
 
 
 class PdfContentExtractionTask(DecisionTask, ABC):
@@ -30,7 +57,7 @@ class PdfContentExtractionTask(DecisionTask, ABC):
     expression and work, stored in the task's output data container.
     """
 
-    __task_type__ = TASK_OPERATIONS["pdf_content_extraction"]
+    __task_type__ = task_operation(OUTPUT_MODEL)
 
     class PdfExtractionResult(TypedDict):
         pdf_url: str
@@ -73,10 +100,12 @@ class PdfContentExtractionTask(DecisionTask, ABC):
             return {
                 "filenames": [],
                 "download_urls": [],
+                "documents": [],
             }
 
         all_filenames = []
         all_download_urls = []
+        all_documents = []
         for binding in bindings:
             container_uri = binding["container"]["value"]
             if self._container_has_harvest_collection(container_uri):
@@ -85,10 +114,12 @@ class PdfContentExtractionTask(DecisionTask, ABC):
                 result = self._fetch_local_files(container_uri)
             all_filenames.extend(result["filenames"])
             all_download_urls.extend(result["download_urls"])
+            all_documents.extend(result.get("documents", [None] * len(result["filenames"])))
 
         return {
             "filenames": all_filenames,
             "download_urls": all_download_urls,
+            "documents": all_documents,
         }
 
     def _container_has_harvest_collection(self, container_uri: str) -> bool:
@@ -115,17 +146,21 @@ class PdfContentExtractionTask(DecisionTask, ABC):
     def _fetch_remote_files(self, container_uri: str) -> dict[str, list[str]]:
         """
         Private helper function to retrieve
-        the download urls and filenames of remote PDFs.
+        the download urls, filenames and documents of remote PDFs.
+
+        The document is the one the remote object is a file of (nie:dataSource). Without that link,
+        the PDF URL itself identifies the document.
 
         Returns:
-            Dictionary containing the lists of PDF filenames and download URLs
+            Dictionary containing the lists of PDF filenames, download URLs and documents
                 Keys:
                     - "filenames": list[str]
                     - "download_urls": list[str]
+                    - "documents": list[str]
         """
         q = f"""
             {get_prefixes_for_query("task", "dct", "nfo", "nie", "mu")}
-            SELECT ?fileUrl ?uuid WHERE {{
+            SELECT ?fileUrl ?uuid ?document WHERE {{
             GRAPH <{GRAPHS["data_containers"]}> {{
                 <{container_uri}> task:hasHarvestingCollection ?collection .
             }}
@@ -136,6 +171,7 @@ class PdfContentExtractionTask(DecisionTask, ABC):
                 ?remote a nfo:RemoteDataObject ;
                     mu:uuid ?uuid ;
                     nie:url ?fileUrl .
+                OPTIONAL {{ ?remote nie:dataSource ?document . }}
             }}
             }}
             """
@@ -147,10 +183,12 @@ class PdfContentExtractionTask(DecisionTask, ABC):
 
         download_urls = [b["fileUrl"]["value"] for b in bindings]
         filenames = [b["uuid"]["value"] + ".pdf" for b in bindings]
+        documents = [b.get("document", b["fileUrl"])["value"] for b in bindings]
 
         return {
             "filenames": filenames,
             "download_urls": download_urls,
+            "documents": documents,
         }
 
     def _fetch_local_files(self, container_uri: str) -> dict[str, list[str]]:
@@ -165,8 +203,8 @@ class PdfContentExtractionTask(DecisionTask, ABC):
                     - "download_urls": list[str]
         """
         q = f"""
-            {get_prefixes_for_query("task", "nfo", "nie")}
-            SELECT ?fileName ?shareIri WHERE {{
+            {get_prefixes_for_query("task", "nfo", "nie", "dct")}
+            SELECT ?fileName ?shareIri ?document WHERE {{
             GRAPH <{GRAPHS["data_containers"]}> {{
                 <{container_uri}> task:hasFile ?file .
             }}
@@ -174,21 +212,25 @@ class PdfContentExtractionTask(DecisionTask, ABC):
             GRAPH <{GRAPHS["files"]}> {{
                 ?file a nfo:FileDataObject ;
                     nfo:fileName ?fileName .
+                OPTIONAL {{ ?file dct:format ?format . }}
+                OPTIONAL {{ ?file nie:dataSource ?document . }}
 
                 ?shareIri a nfo:FileDataObject ;
                         nie:dataSource ?file .
             }}
+            FILTER(!BOUND(?format) || STR(?format) = "{PDF_FORMAT}")
             }}
             """
 
         bindings = query(q, sudo=True).get("results", {}).get("bindings", [])
         if not bindings:
-            raise RuntimeError(
-                "No local share:// files found in data container")
+            # A container without PDFs (e.g. only other files) is not an error: there is nothing to do
+            logger.info(f"No local PDF files found in data container {container_uri}")
 
         return {
             "filenames": [b["fileName"]["value"] for b in bindings],
             "download_urls": [b["shareIri"]["value"] for b in bindings],
+            "documents": [b.get("document", {}).get("value") for b in bindings],
         }
 
     def extract_content_from_pdf(self, input: dict[str, list[str]]) -> list[NormalPdfResult | SkippedPdfResult]:
@@ -213,15 +255,18 @@ class PdfContentExtractionTask(DecisionTask, ABC):
         errors: list[str] = []
         total = len(input["filenames"])
 
-        for filename, download_url in zip(input["filenames"], input["download_urls"]):
+        documents = input.get("documents") or [None] * total
+        for filename, download_url, document in zip(input["filenames"], input["download_urls"], documents):
             parsed = urlparse(download_url)
 
             share_root = os.environ["MOUNTED_SHARE_FOLDER"]
-            share_folder_name = os.path.dirname(share_root)
 
-            if parsed.scheme == share_folder_name:
-                saved_path = os.path.join(
-                    share_root, parsed.netloc + parsed.path)
+            if parsed.scheme == "share":
+                try:
+                    saved_path = share_uri_to_path(download_url, share_root)
+                except ValueError as e:
+                    errors.append(f"path {download_url}: {e}")
+                    continue
 
             else:
                 extract_folder = os.path.join(share_root, "extract")
@@ -268,6 +313,7 @@ class PdfContentExtractionTask(DecisionTask, ABC):
                                 "pdf_url": download_url,
                                 "byte_size": byte_size,
                                 "filename": saved_path,
+                                "document": document,
                             }
                         )
                         continue
@@ -287,6 +333,7 @@ class PdfContentExtractionTask(DecisionTask, ABC):
                             "pdf_url": download_url,
                             "byte_size": byte_size,
                             "filename": saved_path,
+                            "document": document,
                         }
                     )
                 except Exception as e:
@@ -703,6 +750,9 @@ class PdfContentExtractionTask(DecisionTask, ABC):
          - creates an ELI expression for each PDF
          - creates the task's data output container containing the expressions
         """
+        if OUTPUT_MODEL == "oslo":
+            return self.process_oslo()
+
         input = self.fetch_data_from_input_container()
 
         segmentor = get_segmentor(self.task_uri, task=self)
@@ -783,6 +833,82 @@ class PdfContentExtractionTask(DecisionTask, ABC):
         fail_if_no_successes(
             label="PDF processing",
             total=total,
+            successes=successes,
+            errors=errors,
+        )
+
+    def write_document_text(self, document: str, content: str, language: str) -> None:
+        """
+        OSLO mode: write the extracted text and language on the document, replacing what an earlier run wrote.
+        """
+        language_uri = LANGUAGE_CODE_TO_URI.get(language)
+        language_triple = (
+            f"$document eli:language {sparql_escape_uri(language_uri)} ." if language_uri else ""
+        )
+        q = Template(
+            get_prefixes_for_query("prov", "eli")
+            + """
+            DELETE WHERE { GRAPH $graph { $document prov:value ?value . } };
+            DELETE WHERE { GRAPH $graph { $document eli:language ?language . } };
+            INSERT DATA {
+              GRAPH $graph {
+                $document prov:value $content .
+                """ + language_triple + """
+              }
+            }
+            """
+        ).substitute(
+            graph=sparql_escape_uri(OSLO_OUTPUT_GRAPH),
+            document=sparql_escape_uri(document),
+            content=f"{sparql_escape_string(content)}@{language}" if language else sparql_escape_string(content),
+        )
+        update(q, sudo=True)
+
+    def process_oslo(self):
+        """
+        OSLO mode: extract the text of each input PDF with Apache Tika and write it, with its language, on the
+        document the PDF is a file of. No LLM is used and nothing is split: segmenting the text into decisions is
+        left to a next step. The documents are the task's output (task:hasResource).
+        """
+        input = self.fetch_data_from_input_container()
+        if not input["filenames"]:
+            logger.info(f"No PDFs in the input of task {self.task_uri}, nothing to do")
+            return
+
+        extraction_results = self.extract_content_from_pdf(input)
+
+        errors: list[str] = []
+        successes = 0
+        for result in extraction_results:
+            pdf_url = result["pdf_url"]
+            document = result.get("document")
+            try:
+                if not document:
+                    raise RuntimeError("the PDF file has no document (nie:dataSource) to write its text on")
+                if result.get("skipped"):
+                    logger.info(f"PDF {pdf_url} has more than {PDF_PAGE_LIMIT} pages, its text is not extracted")
+                    successes += 1
+                    continue
+                content = result["content"]
+                try:
+                    language = langdetect.detect(content)
+                except Exception:
+                    language = None
+                self.write_document_text(document, content, language)
+                self.results_container_uris.append(self.create_output_container(document))
+                successes += 1
+            except Exception as e:
+                logger.exception(f"Processing PDF {pdf_url} failed")
+                error_msg = f"PDF {pdf_url} failed: {type(e).__name__}: {e}"
+                errors.append(error_msg)
+                try:
+                    write_error_log(self.task_uri, error_msg)
+                except Exception:
+                    logger.exception(f"Could not persist per-PDF error for {pdf_url}")
+
+        fail_if_no_successes(
+            label="PDF processing",
+            total=len(extraction_results),
             successes=successes,
             errors=errors,
         )
