@@ -10,10 +10,18 @@ pdf-content:
     environment:
       SEGMENTATION__LLM__API_KEY: "SECRET"
       APACHE_TIKA_URL: "http://apache-tika:9998/tika"
-      TARGET_GRAPH: http://mu.semte.ch/graphs/harvesting
+      JOB_GRAPH: http://mu.semte.ch/graphs/harvesting
+      DATA_CONTAINER_GRAPH: http://mu.semte.ch/graphs/harvesting
+      HARVEST_COLLECTIONS_GRAPH: http://mu.semte.ch/graphs/harvesting
+      REMOTE_OBJECT_GRAPH: http://mu.semte.ch/graphs/harvesting
+      FILES_GRAPH: http://mu.semte.ch/graphs/harvesting
+      EXPRESSIONS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      WORKS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      MANIFESTATIONS_GRAPH: http://mu.semte.ch/graphs/public/pdf
+      AI_GRAPH: http://mu.semte.ch/graphs/public/pdf
       PUBLICATION_GRAPH: http://mu.semte.ch/graphs/public/pdf
       MOUNTED_SHARE_FOLDER: "/mnt/share"
-      CONFIG_ENV_VARS: APACHE_TIKA_URL,MOUNTED_SHARE_FOLDER,TARGET_GRAPH,PUBLICATION_GRAPH,OUTPUT_MODEL,PDF_PAGE_LIMIT
+      CONFIG_ENV_VARS: APACHE_TIKA_URL,MOUNTED_SHARE_FOLDER,JOB_GRAPH,DATA_CONTAINER_GRAPH,HARVEST_COLLECTIONS_GRAPH,REMOTE_OBJECT_GRAPH,FILES_GRAPH,EXPRESSIONS_GRAPH,WORKS_GRAPH,MANIFESTATIONS_GRAPH,AI_GRAPH,PUBLICATION_GRAPH,OUTPUT_MODEL,PDF_PAGE_LIMIT
     volumes:
       - ./data/files:/mnt/share
 ```
@@ -22,7 +30,7 @@ pdf-content:
 
 2. Mount the folder data/files in the lblod/app-decide repo as a volume and add the mounted path as the environment variable 'MOUNTED_SHARE_FOLDER'. This is the location where the local PDFs must be stored, whereas the remote PDFs will be saved in the folder 'extract' at that location.
 
-3. The file [sparql_config.py](src/sparql_config.py) allows to easily configure SPARQL prefixes and URIs. In case a single graph for input and a single graph for output is desired, set the environment variables TARGET_GRAPH (input) and/or PUBLICATION_GRAPH (output).
+3. Set the graphs the service reads from and writes to, see [Environment Variables](#environment-variables). Each graph has its own variable; use the same value to combine them in a single graph.
 
 ## Configuration
 
@@ -105,8 +113,16 @@ The service uses a `config.json` file for segmentation settings. The `segmentati
 |----------|---------|-------------|
 | `APACHE_TIKA_URL` | none, required | Apache Tika endpoint, e.g. `http://apache-tika:9998/tika` |
 | `MOUNTED_SHARE_FOLDER` | none, required | Path where the shared files folder is mounted, e.g. `/mnt/share` |
-| `TARGET_GRAPH` | a separate graph per type | Single graph for all input (tasks, data containers, files, …) |
-| `PUBLICATION_GRAPH` | a separate graph per type | Single graph for all output. If not set, `oslo` output goes to `http://mu.semte.ch/graphs/expressions` |
+| `JOB_GRAPH` | `http://mu.semte.ch/graphs/jobs` | Input: jobs and tasks |
+| `DATA_CONTAINER_GRAPH` | `http://mu.semte.ch/graphs/data-containers` | Input and results containers |
+| `HARVEST_COLLECTIONS_GRAPH` | `http://mu.semte.ch/graphs/harvest-collections` | Input: harvesting collections (remote PDFs) |
+| `REMOTE_OBJECT_GRAPH` | `http://mu.semte.ch/graphs/remote-objects` | Input: remote data objects (remote PDFs) |
+| `FILES_GRAPH` | `http://mu.semte.ch/graphs/files` | Input: files (local PDFs) |
+| `EXPRESSIONS_GRAPH` | `http://mu.semte.ch/graphs/expressions` | `eli` output: Expressions |
+| `WORKS_GRAPH` | `http://mu.semte.ch/graphs/works` | `eli` output: Works |
+| `MANIFESTATIONS_GRAPH` | `http://mu.semte.ch/graphs/manifestations` | `eli` output: Manifestations |
+| `AI_GRAPH` | `http://mu.semte.ch/graphs/ai` | `eli` output: title annotations |
+| `PUBLICATION_GRAPH` | the value of `EXPRESSIONS_GRAPH` | `oslo` output: text and language |
 | `OUTPUT_MODEL` | `eli` | What is written to the triple store: `eli` or `oslo`, see [Output](#output) |
 | `PDF_PAGE_LIMIT` | `10` | PDFs with more pages are not extracted (counted as skipped, not as failed) |
 | `CONFIG_ENV_VARS` | none | Comma-separated names of the environment variables to store in the triple store as the agent's configuration. Names that are not set are skipped. Do not list secrets such as `SEGMENTATION__LLM__API_KEY` |
